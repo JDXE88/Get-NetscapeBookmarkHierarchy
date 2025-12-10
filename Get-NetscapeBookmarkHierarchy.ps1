@@ -141,6 +141,7 @@ function Get-NetscapeBookmarkHierarchy {
     }
 
     process {
+
         # Index all lines containing HTML tags
         $bookmarkindex = $bookmarkContent | Select-String -SimpleMatch '<' -List
         Write-Verbose "Found $($bookmarkindex.Count) lines with HTML tags"
@@ -170,26 +171,25 @@ function Get-NetscapeBookmarkHierarchy {
 
         foreach ($item in $bookmarkindex) {
             switch ($item.Type) {
+
                 "Folder" {
-                    # Extract folder name and metadata
                     if ($item.Line -match '<H3[^>]*>([^<]+)') {
                         $folderName = $matches[1]
                     } else {
                         $folderName = "Unknown"
                     }
-                    
-                    # Extract folder timestamps
+
                     $folderCreated = $null
                     $folderModified = $null
-                    
+
                     if ($item.Line -match 'ADD_DATE="(\d+)"') {
                         $folderCreated = [System.DateTimeOffset]::FromUnixTimeSeconds($matches[1]).LocalDateTime
                     }
-                    
+
                     if ($item.Line -match 'LAST_MODIFIED="(\d+)"') {
                         $folderModified = [System.DateTimeOffset]::FromUnixTimeSeconds($matches[1]).LocalDateTime
                     }
-                    
+
                     $folderObj = [PSCustomObject]@{
                         Name = $folderName
                         Line = $item.LineNumber
@@ -197,5 +197,115 @@ function Get-NetscapeBookmarkHierarchy {
                         ParentFolder = if ($stack.Count -gt 0) { $stack.Peek().Name } else { $null }
                         Created = $folderCreated
                         LastModified = $folderModified
-                        Bookmarks_Count = 0  # Will be calculated later
+                        Bookmarks_Count = 0
                     }
+
+                    $folderHierarchy += $folderObj
+                }
+
+                "Open_Container" {
+                    if ($folderHierarchy.Count -gt 0) {
+                        $lastFolder = $folderHierarchy[-1]
+                        if ($lastFolder.Line -eq ($item.LineNumber - 1) -or 
+                            $lastFolder.Line -eq ($item.LineNumber - 2)) {
+                            $stack.Push($lastFolder)
+                        }
+                    }
+                }
+
+                "Bookmark" {
+                    $url = $null
+                    if ($item.Line -match 'HREF="([^"]+)"') {
+                        $url = $matches[1]
+                    }
+
+                    $label = $null
+                    if ($item.Line -match '>([^<]+)</A>') {
+                        $label = $matches[1]
+                    }
+
+                    $bookmarkCreated = $null
+                    if ($item.Line -match 'ADD_DATE="(\d+)"') {
+                        $bookmarkCreated = [System.DateTimeOffset]::FromUnixTimeSeconds($matches[1]).LocalDateTime
+                    }
+
+                    $folderPath = if ($stack.Count -gt 0) {
+                        ($stack.ToArray()[($stack.Count-1)..0] | Select-Object -ExpandProperty Name) -join ' > '
+                    } else {
+                        "(Root)"
+                    }
+
+                    $parentFolder = if ($stack.Count -gt 0) { $stack.Peek() } else { $null }
+
+                    if (-not $parentFolder.Name) {
+                        $parentFolderName = "Other Favourites"
+                    } else {
+                        $parentFolderName = $parentFolder.Name
+                        $parentFolder.Bookmarks_Count++
+                    }
+
+                    $bookmarkObj = [PSCustomObject]@{
+                        Bookmark_Label       = $label
+                        Bookmark_Url         = $url
+                        Bookmark_Created     = $bookmarkCreated
+                        Folder_Path          = $folderPath
+                        Folder_Label         = $parentFolderName
+                        Folder_Created       = $parentFolder.Created
+                        Folder_Last_Modified = $parentFolder.LastModified
+                        Depth                = $stack.Count
+                        Line                 = $item.LineNumber
+                    }
+
+                    $bookmarkHierarchy += $bookmarkObj
+                }
+
+                "Close_Container" {
+                    if ($stack.Count -gt 0) {
+                        $stack.Pop() | Out-Null
+                    }
+                }
+            }
+        }
+
+        Write-Verbose "Parsing complete. Found $($folderHierarchy.Count) folders and $($bookmarkHierarchy.Count) bookmarks"
+
+        if ($DisplayResults) {
+            Write-Host "`n=== FOLDER HIERARCHY ===" -ForegroundColor Cyan
+            $folderHierarchy | Format-Table Name, Depth, ParentFolder, Bookmarks_Count, Created, Line -AutoSize
+
+            Write-Host "`n=== NESTED FOLDERS ===" -ForegroundColor Cyan
+            $folderHierarchy | Where-Object { $null -ne $_.ParentFolder } | ForEach-Object {
+                Write-Host ("  " * $_.Depth) "└─ $($_.Name) ($($_.Bookmarks_Count) bookmarks) (inside $($_.ParentFolder))"
+            }
+
+            Write-Host "`n=== BOOKMARKS ===" -ForegroundColor Green
+            $bookmarkHierarchy | Format-Table Bookmark_Label, Folder_Path, Bookmark_Url, Depth -AutoSize
+
+            Write-Host "`n=== BOOKMARKS BY FOLDER ===" -ForegroundColor Yellow
+            $bookmarkHierarchy | Group-Object Folder_Path | ForEach-Object {
+                Write-Host "`n$($_.Name) ($($_.Count) bookmarks)"
+            }
+        }
+
+        switch ($OutputType) {
+            "PSObject" { 
+                return @{
+                    FolderHierarchy   = $folderHierarchy
+                    BookmarkHierarchy = $bookmarkHierarchy
+                }
+            }
+            "HashTable" {
+                return @{
+                    FolderHierarchy   = $folderHierarchy | ForEach-Object { $_ | Select-Object * -AsHashTable }
+                    BookmarkHierarchy = $bookmarkHierarchy | ForEach-Object { $_ | Select-Object * -AsHashTable }
+                }
+            }
+            "Json" {
+                return @{
+                    FolderHierarchy   = $folderHierarchy
+                    BookmarkHierarchy = $bookmarkHierarchy
+                } | ConvertTo-Json -Depth 10
+            }
+        }
+    }
+}
